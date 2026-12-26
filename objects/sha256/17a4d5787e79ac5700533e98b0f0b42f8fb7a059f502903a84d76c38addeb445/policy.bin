@@ -1,0 +1,1092 @@
+# AI-VPN VPN — корзина реальных назначений
+#
+# Один список для двух применений (см. ROUTING.md §4):
+#   1. критерий готовности  — "работает" означает "эти цели открываются", а не "канал жив";
+#   2. вход для автоматики  — что зондируют сентинелы, чтобы вердикты обновлялись сами.
+#
+# Правится в git. Автоматика ЧИТАЕТ этот файл и пишет вердикты отдельно
+# (ops/probe/verdicts.sqlite); состав корзины она не меняет — только человек.
+#
+# Seed-набор зафиксирован 26.08.2026; TZ-14 14.09.2026 расширил корзину до 150 целей.
+# Новые цели берутся из уже используемых routing-списков и записываются только после живого замера.
+
+version: 3
+
+# --- TZ-2: три разных scope -------------------------------------------------------
+# probe_scope — единица активной диагностики; по умолчанию только тот host, который
+# реально наблюдали/выбрали. identity_scope и routing_scope — declared service-family:
+# связанные домены должны видеть согласованный egress/DNS identity и переключаться одной
+# транзакцией. Конкретная цель при необходимости может переопределить любой scope списком.
+scope_defaults:
+  probe_scope: host
+  identity_scope: target_domains
+  routing_scope: target_domains
+
+# --- Классы целей -----------------------------------------------------------------
+#
+# ПОКРЫТИЕ — НЕ ЯДРО (правило заведено 15.09.2026, стоило суток простоя публикации).
+# `pinned: true` — это не «важный сайт», а «ЛЮБОЙ его красный останавливает публикацию
+# ВСЕГО ruleset целиком». Такой список обязан оставаться коротким и осознанно выбранным.
+# 14.09.2026 корзину расширили с 40 до 150 целей и заодно положили в `ru-critical` три
+# десятка региональных порталов — ядро выросло с 11 до 41 цели. Через час после того, как
+# сентинел начал их мерить, `belgorod.ru` и `e-yakutia.ru` оказались красными и остановили
+# публикацию: предохранитель, существующий ради Госуслуг и банков, стал заложником
+# областного портала. Порталы переведены в `ru-normal` — они по-прежнему измеряются и
+# входят в метрику готовности, но остановить публикацию больше не могут.
+# Добавляя цель в `ru-critical`, ответь на вопрос: «если ЭТО не откроется, продукт сломан
+# для россиянина?» Если нет — класс `ru-normal`.
+classes:
+  ru-critical:
+    описание: Ломать нельзя ни при каких условиях. Автоматика читает, но не может вывести из direct.
+    expect: direct
+    pinned: true
+  ru-normal:
+    описание: Российские сервисы. Ломается — неприятно, но не катастрофа. Автоматика может править.
+    expect: direct
+    pinned: false
+  foreign-core:
+    описание: То, ради чего проект существует. Ожидаем туннель, но проверяем, не хватит ли дешевле.
+    expect: tunnel
+    pinned: false
+  bulk:
+    описание: Большие байты без политической и гео-ставки. Главный кандидат снять нагрузку с узла.
+    expect: direct
+    pinned: false
+  reputation:
+    описание: Назначения, воюющие с datacenter-IP (класс B5). Проверка репутации exit-адреса.
+    expect: tunnel
+    pinned: false
+  control:
+    описание: Контрольные цели. Отличают "сломался наш путь" от "лежит сама цель".
+    expect: direct
+    pinned: true
+
+# --- Пути, по которым гоняется каждая цель (ROUTING.md §3) ------------------------
+# Порядок = порядок стоимости. Политика выбирает первый со статусом ok.
+paths:
+  - id: direct
+    описание: Напрямую, без ничего.
+  - id: direct-plus
+    описание: >
+      Напрямую, но с обходом DPI на клиенте. НЕ одна настройка, а пространство стратегий
+      (десинхронизация, seqovl, fake/TTL, фрагментация, версия QUIC) — PLAN.md §5.6 п.3-4.
+      Рабочая стратегия зависит от оператора и протухает, поэтому контур её ИЩЕТ, а не
+      конфигурирует; перебор — только на зондах. Байт на узле — ноль.
+    стратегии: ops/probe/strategies.yaml
+    доступен_на: [windows, android, ios]  # ios — только через fragment/noises внутри Xray
+  - id: presentation
+    описание: >
+      Пятый класс (PLAN.md §5.6 п.8): назначение гейтит не по IP, а по виду клиента —
+      Accept-Language, часовой пояс, локаль, WebRTC, Geolocation. Ни маршрутизация, ни
+      туннель этого не касаются; доставляется профилем браузера, а не правилом.
+    доступен_на: [windows, android, ios]
+  - id: tunnel
+    описание: Основной канал; автовыбор — заголовками подписки Happ (PLAN.md §5.1-5.3).
+  - id: tunnel-alt
+    описание: Тот же туннель, другой exit-IP (node-2 или прокси-хоп с узла). Против B5.
+
+# --- Общие параметры пробы --------------------------------------------------------
+# Третий чек — тот, ради которого зонд вообще нужен отдельно от пользователя:
+# ловит "хендшейк прошёл, поток замер после ~16 КБ" (PLAN.md §2).
+probe_defaults:
+  timeout_s: 30
+  min_bytes: 65536          # выше порога заморозки с запасом
+  max_stall_s: 3            # пауза внутри потока дольше этой = stall, а не ok
+  ok_status: [200, 204, 301, 302]
+  fail_markers:             # общие заглушки; специфичные — у цели
+    - "Доступ ограничен"
+    - "ограничен доступ к информационному ресурсу"
+    - "Роскомнадзор"
+    - "not available in your country"
+    - "VPN"                 # только в сочетании с не-200; см. ops/probe/runner.py
+
+# --- Цели -------------------------------------------------------------------------
+# probe.authority (необязательно): active по умолчанию; none — активная проба не
+# авторитетна, по ней нельзя судить о блокировке и нельзя запускать самолечение.
+targets:
+
+  # === ru-critical: закреплено, автоматика не трогает ===
+  - id: gosuslugi
+    class: ru-critical
+    domains: [gosuslugi.ru, esia.gosuslugi.ru, "*.gosuslugi.ru"]
+    probe: {url: "https://esia.gosuslugi.ru/login/", min_bytes: 46080}
+    примечание: С 15.04.2026 режет пользователей VPN (класс B5). Через туннель обязан падать —
+      это ожидаемый результат, а не ошибка пробы.
+
+  - id: gosklyuch
+    class: ru-critical
+    domains: [goskey.ru, gosuslugi.ru]
+    # min_bytes 24576 был взят с потолка и НИКОГДА не достигался: 14.09.2026 измерено с двух
+    # разных сетей (beeline и bitrace, 2/2 попытки каждая) — goskey.ru/ отдаёт HTTP 200 и
+    # ровно 7978 байт, столько же, сколько отдавал 01.09. Порог выше реального размера
+    # страницы давал вечный `stall`, и этот ложный «красный» закреплённого ядра ОДИН
+    # останавливал всю публикацию R3 (ROUTING.md §8 п.1). Порог — под измеренным размером,
+    # а не над ним; заглушку в пару килобайт он по-прежнему ловит.
+    probe: {url: "https://goskey.ru/", min_bytes: 16384, allow_small_eof: true}
+
+  - id: nalog
+    class: ru-critical
+    domains: [nalog.ru, "*.nalog.ru", lkfl2.nalog.ru, nalog.gov.ru, "*.nalog.gov.ru"]
+    probe: {url: "https://www.nalog.gov.ru/rn77/", min_bytes: 89088}
+    примечание: >
+      29.08.2026, первый боевой прогон (R1): старый url (lkfl2.nalog.ru/login/) давал 404
+      ОБОИМИ путями — не блокировка, домен просто переехал (ФНС мигрировала на nalog.gov.ru,
+      nalog.ru теперь редиректит туда). lkfl2.nalog.ru/lkfl/ (реальная страница входа после
+      редиректа) отдаёт 503 напрямую по https — похоже, сама флаки/просит http, не годится
+      как проба. www.nalog.gov.ru/rn77/ — чистый 200, стабильные 148 КБ. Отсюда же и правка
+      в deploy/ru-priority-domains.txt: nalog.gov.ru добавлен отдельной строкой — правило
+      "по домену" иначе не сработает на второй половине редирект-цепочки.
+
+  - id: sbp-nspk
+    class: ru-critical
+    domains: [nspk.ru, "*.nspk.ru", qr.nspk.ru]
+    probe: {url: "https://qr.nspk.ru/", min_bytes: 17408}
+    примечание: Байт мало по построению — эндпоинт, не страница. min_bytes занижен намеренно.
+
+  - id: sber
+    class: ru-critical
+    domains: [sberbank.ru, "*.sberbank.ru", online.sberbank.ru, sbrf.ru]
+    # 14.09.2026: Python TLS не доверяет цепочке, браузерный trust store отличается; отказ не авторитетен.
+    probe: {url: "https://online.sberbank.ru/CSAFront/index.do", authority: none, min_bytes: 44032}
+
+  - id: vtb
+    class: ru-critical
+    domains: [vtb.ru, "*.vtb.ru", online.vtb.ru]
+    # 09.09.2026: TLS Python зависает через candidate SOCKS и mixed ingress, браузер
+    # открывает сайт. Фильтрация ClientHello: отказ пробы не свидетельствует о пути.
+    probe: {url: "https://online.vtb.ru/", authority: none, min_bytes: 204800}
+
+  - id: tbank
+    class: ru-critical
+    domains: [tbank.ru, tinkoff.ru, "*.tbank.ru", "*.tinkoff.ru"]
+    probe: {url: "https://www.tbank.ru/", min_bytes: 1110016}
+
+  - id: alfabank
+    class: ru-critical
+    domains: [alfabank.ru, "*.alfabank.ru"]
+    # 14.09.2026: Python TLS получает недоверенную цепочку; это свойство измерителя, не доказательство пути.
+    probe: {url: "https://web.alfabank.ru/", authority: none, min_bytes: 18432}
+
+  - id: gazprombank
+    class: ru-critical
+    domains: [gazprombank.ru, "*.gazprombank.ru"]
+    probe: {url: "https://www.gazprombank.ru/", min_bytes: 620544}
+
+  - id: yookassa
+    class: ru-critical
+    domains: [yookassa.ru, "*.yookassa.ru", yoomoney.ru]
+    # 14.09.2026: Python TLS не может построить цепочку; браузерный клиент и raw probe неэквивалентны.
+    probe: {url: "https://yookassa.ru/", authority: none, min_bytes: 133120}
+
+  - id: mos-emias
+    class: ru-critical
+    domains: [mos.ru, "*.mos.ru", emias.info, "*.emias.info"]
+    # Та же история, что у gosklyuch (14.09.2026): цель жила на общем probe_defaults.min_bytes
+    # = 65536, а emias.info/ отдаёт HTTP 200 и 17794 байта — с beeline и с bitrace одинаково,
+    # 2/2 попытки. Вечный ложный `stall` на закреплённом ядре. Порог — под измеренным размером.
+    probe: {url: "https://emias.info/", min_bytes: 16384}
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: rucrit-pochta-ru
+    class: ru-normal
+    domains: [pochta.ru]
+    probe: {url: "https://pochta.ru/", min_bytes: 211968}
+    audit: {bytes: 343584, status: 200, final_host: "www.pochta.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-mosenergosbyt-ru
+    class: ru-normal
+    domains: [mosenergosbyt.ru]
+    probe: {url: "https://mosenergosbyt.ru/", min_bytes: 82944}
+    audit: {bytes: 139216, status: 200, final_host: "www.mosenergosbyt.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-mosobleirc-ru
+    class: ru-normal
+    domains: [mosobleirc.ru, "xn--90aijkdmaud0d.xn--p1ai"]
+    probe: {url: "https://mosobleirc.ru/", min_bytes: 136192}
+    audit: {bytes: 227649, status: 200, final_host: "xn--90aijkdmaud0d.xn--p1ai", measured_at: "2026-09-14"}
+
+  - id: rucrit-mosoblgaz-ru
+    class: ru-normal
+    domains: [mosoblgaz.ru]
+    probe: {url: "https://mosoblgaz.ru/", min_bytes: 92160}
+    audit: {bytes: 155960, status: 200, final_host: "mosoblgaz.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-mgfoms-ru
+    class: ru-normal
+    domains: [mgfoms.ru]
+    probe: {url: "https://mgfoms.ru/", min_bytes: 76800}
+    audit: {bytes: 129294, status: 200, final_host: "www.mgfoms.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-pesc-ru
+    class: ru-normal
+    domains: [pesc.ru]
+    probe: {url: "https://pesc.ru/", min_bytes: 58368}
+    audit: {bytes: 98837, status: 200, final_host: "pesc.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-astrakhan-ru
+    class: ru-normal
+    domains: [astrakhan.ru]
+    probe: {url: "https://astrakhan.ru/", min_bytes: 81920}
+    audit: {bytes: 136818, status: 200, final_host: "astrakhan.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-belgorod-ru
+    class: ru-normal
+    domains: [belgorod.ru]
+    probe: {url: "https://belgorod.ru/", min_bytes: 55296}
+    audit: {bytes: 93326, status: 200, final_host: "belgorod.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-buryatia-ru
+    class: ru-normal
+    domains: [buryatia.ru]
+    probe: {url: "https://buryatia.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 9138, status: 200, final_host: "buryatia.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-cap-ru
+    class: ru-normal
+    domains: [cap.ru]
+    probe: {url: "https://cap.ru/", min_bytes: 88064}
+    audit: {bytes: 148153, status: 200, final_host: "cap.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-crimea-ru
+    class: ru-normal
+    domains: [crimea.ru]
+    probe: {url: "https://crimea.ru/", min_bytes: 26624}
+    audit: {bytes: 44694, status: 200, final_host: "crimea.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-dzvr-ru
+    class: ru-normal
+    domains: [dzvr.ru]
+    probe: {url: "https://dzvr.ru/", min_bytes: 16384}
+    audit: {bytes: 18180, status: 200, final_host: "dzvr.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-e-yakutia-ru
+    class: ru-normal
+    domains: [e-yakutia.ru]
+    probe: {url: "https://e-yakutia.ru/", min_bytes: 76800}
+    audit: {bytes: 131530, status: 200, final_host: "e-yakutia.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-edu-74-ru
+    class: ru-normal
+    domains: [edu-74.ru]
+    probe: {url: "https://edu-74.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 11029, status: 200, final_host: "edu-74.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-ekburg-ru
+    class: ru-normal
+    domains: [ekburg.ru]
+    probe: {url: "https://ekburg.ru/", min_bytes: 34816}
+    audit: {bytes: 58901, status: 200, final_host: "www.ekburg.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-grfc-ru
+    class: ru-normal
+    domains: [grfc.ru]
+    probe: {url: "https://grfc.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 6372, status: 200, final_host: "grfc.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-i-ola-ru
+    class: ru-normal
+    domains: [i-ola.ru]
+    probe: {url: "https://i-ola.ru/", min_bytes: 123904}
+    audit: {bytes: 217273, status: 200, final_host: "i-ola.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-irkutsk-ru
+    class: ru-normal
+    domains: [irkutsk.ru]
+    probe: {url: "https://irkutsk.ru/", min_bytes: 18432}
+    audit: {bytes: 31399, status: 200, final_host: "irkutsk.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-izhevsk-ru
+    class: ru-normal
+    domains: [izhevsk.ru]
+    probe: {url: "https://izhevsk.ru/", min_bytes: 40960}
+    audit: {bytes: 69950, status: 200, final_host: "izhevsk.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-kaluga-ru
+    class: ru-normal
+    domains: [kaluga.ru]
+    probe: {url: "https://kaluga.ru/", min_bytes: 35840}
+    audit: {bytes: 44557, status: 200, final_host: "www.kaluga.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-kchr-ru
+    class: ru-normal
+    domains: [kchr.ru]
+    probe: {url: "https://kchr.ru/", min_bytes: 249856}
+    audit: {bytes: 417114, status: 200, final_host: "kchr.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-kurgan-ru
+    class: ru-normal
+    domains: [kurgan.ru]
+    probe: {url: "https://kurgan.ru/", min_bytes: 95232}
+    audit: {bytes: 158500, status: 200, final_host: "kurgan.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-kursk-ru
+    class: ru-normal
+    domains: [kursk.ru]
+    probe: {url: "https://kursk.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 13602, status: 200, final_host: "kursk.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-lipetsk-ru
+    class: ru-normal
+    domains: [lipetsk.ru]
+    probe: {url: "https://lipetsk.ru/", min_bytes: 212992}
+    audit: {bytes: 355751, status: 200, final_host: "lipetsk.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-tatarstan-ru
+    class: ru-normal
+    domains: [tatarstan.ru]
+    probe: {url: "https://tatarstan.ru/", min_bytes: 35840}
+    audit: {bytes: 59842, status: 200, final_host: "tatarstan.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-tomsk-ru
+    class: ru-normal
+    domains: [tomsk.ru]
+    probe: {url: "https://tomsk.ru/", min_bytes: 41984}
+    audit: {bytes: 70631, status: 200, final_host: "www.tomsk.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-tver-ru
+    class: ru-normal
+    domains: [tver.ru]
+    probe: {url: "https://tver.ru/", min_bytes: 97280}
+    audit: {bytes: 165812, status: 200, final_host: "tver.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-tyumen-ru
+    class: ru-normal
+    domains: [tyumen.ru]
+    probe: {url: "https://tyumen.ru/", min_bytes: 312320}
+    audit: {bytes: 517804, status: 200, final_host: "tyumen.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-yamal-ru
+    class: ru-normal
+    domains: [yamal.ru]
+    probe: {url: "https://yamal.ru/", min_bytes: 54272}
+    audit: {bytes: 92108, status: 200, final_host: "yamal.ru", measured_at: "2026-09-14"}
+
+  - id: rucrit-yakutia-ru
+    class: ru-normal
+    domains: [yakutia.ru]
+    probe: {url: "https://yakutia.ru/", min_bytes: 45056}
+    audit: {bytes: 75718, status: 200, final_host: "yakutia.ru", measured_at: "2026-09-14"}
+
+  # === ru-normal ===
+  - id: ozon
+    class: ru-normal
+    domains: [ozon.ru, "*.ozon.ru", ozone.ru]
+    # 17.09.2026 raw HTTP попадает в устойчивую redirect-loop; это свойство защиты сайта,
+    # поэтому open-проба не авторитетна для route verdict.
+    probe: {url: "https://www.ozon.ru/", authority: none}
+    actions:
+      - {id: login, operation: login, probe: {authority: none, evidence: insufficient_evidence}}
+    # No purpose-built auth endpoint has been measured: missing action URL is deliberate and
+    # makes the action consumer return insufficient_evidence instead of treating landing as auth.
+
+  - id: wildberries
+    class: ru-normal
+    domains: [wildberries.ru, "*.wildberries.ru", wb.ru]
+    # 17.09.2026 landing/robots отвергают автоматику, а favicon стабильно даёт 200 на обоих exits.
+    # Сама проба остаётся non-authoritative: это liveness, не доказательство пользовательского действия.
+    probe: {url: "https://www.wildberries.ru/favicon.ico", authority: none, min_bytes: 16384, allow_small_eof: true}
+
+  - id: avito
+    class: ru-normal
+    domains: [avito.ru, "*.avito.ru"]
+    # 10.09.2026: зонд получил HTTP 403 с антибот-страницей 27 650 Б — это отказ измерителю, не сети.
+    probe: {url: "https://www.avito.ru/", authority: none, min_bytes: 812032}
+
+  - id: vk
+    class: ru-normal
+    domains: [vk.com, "*.vk.com", vk.ru, userapi.com, "*.userapi.com"]
+    # 14.09.2026: Python TLS не может построить цепочку; не красим маршрут отказом trust store.
+    probe: {url: "https://vk.com/", authority: none, min_bytes: 106496}
+
+  - id: yandex
+    class: ru-normal
+    domains: ["yandex.ru", "*.yandex.ru", "yandex.net", "*.yandex.net", "ya.ru"]
+    probe: {url: "https://ya.ru/", min_bytes: 346112}
+
+  - id: mailru
+    class: ru-normal
+    domains: [mail.ru, "*.mail.ru"]
+    # 14.09.2026 landing redirect отдаёт <1 KiB; это валидный redirect, не payload freeze.
+    probe: {url: "https://mail.ru/", min_bytes: 16384, allow_small_eof: true}
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: runorm-lemanapro-ru
+    class: ru-normal
+    domains: [lemanapro.ru]
+    # 17.09.2026 /robots.txt стабильно 200/1787 B на обоих независимых exits; landing даёт 401.
+    probe: {url: "https://lemanapro.ru/robots.txt", min_bytes: 16384, allow_small_eof: true, authority: none}
+    audit: {bytes: 1787, status: 200, final_host: "lemanapro.ru", measured_at: "2026-09-17"}
+
+  - id: runorm-yadro-ru
+    class: ru-normal
+    domains: [yadro.ru]
+    probe: {url: "https://yadro.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 3626, status: 200, final_host: "yadro.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-ttk-ru
+    class: ru-normal
+    domains: [ttk.ru]
+    probe: {url: "https://ttk.ru/", min_bytes: 104448}
+    audit: {bytes: 172640, status: 200, final_host: "chita.ttk.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-bitrix-info
+    class: ru-normal
+    domains: [bitrix.info]
+    # 17.09.2026 integration endpoint стабильно 200/9719 B на обоих exits; apex отвечает 403.
+    probe: {url: "https://integration.bitrix.info/app/1ctotal/v2/index.php", min_bytes: 16384, allow_small_eof: true, authority: none}
+    audit: {bytes: 9719, status: 200, final_host: "integration.bitrix.info", measured_at: "2026-09-17"}
+
+  - id: runorm-rzd-bonus-ru
+    class: ru-normal
+    domains: [rzd-bonus.ru]
+    probe: {url: "https://rzd-bonus.ru/", min_bytes: 22528}
+    audit: {bytes: 38109, status: 200, final_host: "rzd-bonus.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-bkvet-ru
+    class: ru-normal
+    domains: [bkvet.ru]
+    probe: {url: "https://bkvet.ru/", min_bytes: 114688}
+    audit: {bytes: 191347, status: 200, final_host: "bkvet.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-bryansk-ru
+    class: ru-normal
+    domains: [bryansk.ru]
+    probe: {url: "https://bryansk.ru/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 3131, status: 200, final_host: "bryansk.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-chel-ru
+    class: ru-normal
+    domains: [chel.ru]
+    probe: {url: "https://chel.ru/", min_bytes: 315392}
+    audit: {bytes: 526488, status: 200, final_host: "chel.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-chita-ru
+    class: ru-normal
+    domains: [chita.ru]
+    probe: {url: "https://chita.ru/", min_bytes: 323584}
+    audit: {bytes: 531978, status: 200, final_host: "www.chita.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-irk-ru
+    class: ru-normal
+    domains: [irk.ru]
+    probe: {url: "https://irk.ru/", min_bytes: 143360}
+    audit: {bytes: 227983, status: 200, final_host: "www.irk.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-murmansk-ru
+    class: ru-normal
+    domains: [murmansk.ru]
+    probe: {url: "https://murmansk.ru/", min_bytes: 22528}
+    audit: {bytes: 37925, status: 200, final_host: "murmansk.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-nn-ru
+    class: ru-normal
+    domains: [nn.ru]
+    probe: {url: "https://nn.ru/", min_bytes: 311296}
+    audit: {bytes: 517421, status: 200, final_host: "www.nn.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-novosibirsk-ru
+    class: ru-normal
+    domains: [novosibirsk.ru, nsk.ru]
+    probe: {url: "https://novosibirsk.ru/", min_bytes: 16384}
+    audit: {bytes: 25157, status: 200, final_host: "nsk.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-ooc-school-ru
+    class: ru-normal
+    domains: [ooc-school.ru]
+    probe: {url: "https://ooc-school.ru/", min_bytes: 29696}
+    audit: {bytes: 50578, status: 200, final_host: "ooc-school.ru", measured_at: "2026-09-14"}
+
+  - id: runorm-pskov-ru
+    class: ru-normal
+    domains: [pskov.ru]
+    probe: {url: "https://pskov.ru/", min_bytes: 94208, authority: none}
+    audit: {bytes: 157751, status: 200, final_host: "pskov.ru", measured_at: "2026-09-17"}
+
+  - id: runorm-smolensk-ru
+    class: ru-normal
+    domains: [smolensk.ru]
+    probe: {url: "https://smolensk.ru/", min_bytes: 47104}
+    audit: {bytes: 78664, status: 200, final_host: "smolensk.ru", measured_at: "2026-09-14"}
+
+  # === foreign-core ===
+  - id: youtube
+    class: foreign-core
+    domains: [youtube.com, "*.youtube.com", googlevideo.com, "*.googlevideo.com", ytimg.com]
+    probe: {url: "https://www.youtube.com/", min_bytes: 131072}
+    примечание: Главный кандидат на класс B3 (шейпинг, а не блок). Порог байт поднят —
+      именно здесь заморозка проявляется раньше всего.
+
+  - id: telegram
+    class: foreign-core
+    domains: [telegram.org, "*.telegram.org", t.me, telegram.me, "*.telegram-cdn.org"]
+    # 14.09.2026 фактический ответ ~45 KiB; порог ниже тела, чтобы EOF не считался stall.
+    probe: {url: "https://core.telegram.org/", min_bytes: 32768}
+    actions:
+      - {id: send-message, operation: send, probe: {authority: none, evidence: insufficient_evidence}}
+      - {id: upload-file, operation: upload, probe: {authority: none, evidence: insufficient_evidence}}
+    # No measured echo/upload test endpoint exists here. Missing action URLs are deliberate:
+    # the consumer fails closed instead of POSTing to the public landing/API surface.
+
+  # Более частная Google-политика стоит раньше широкого *.google.com до тех пор, пока Z2
+  # не переведёт verify.py::_target на order-independent select_target_for_host (TZ-37 request).
+  - id: gemini
+    class: foreign-core
+    domains: [gemini.google.com, aistudio.google.com, notebooklm.google.com]
+    # Presentation-gate зависит от браузерных сигналов; raw HTTP probe по определению не авторитетен.
+    probe: {url: "https://gemini.google.com/", authority: none, min_bytes: 505856}
+    actions:
+      - {id: send-message, operation: send, probe: {authority: none, evidence: insufficient_evidence}}
+    # No safe deterministic message echo endpoint is available; missing action URL is deliberate.
+    expect_override: presentation
+    примечание: >
+      ЗАКРЫТО 26.08.2026 владельцем — механизм оказался не сетевым. Доступ к Gemini и NotebookLM
+      на полностью российских Google-аккаунтах БЕЗ VPN даёт Firefox с набором:
+      privacy.resistFingerprinting=true, letterboxing=true, media.peerconnection.enabled=false,
+      network.trr.mode=2, intl.accept_languages="en-US en", geo.enabled=false.
+      Рабочий компромисс именно для Google-сервисов: trr.mode=2 (DoH с фолбэком), НЕ 3.
+      Механизм: resistFingerprinting подменяет часовой пояс на UTC и локаль на en-US,
+      accept_languages закрепляет это в заголовке, geo.enabled=false убирает геолокацию —
+      Google видит US-локаль и не включает региональный гейт. Это класс B4-soft (мягкий
+      гео-гейт по КЛИЕНТСКИМ признакам), PLAN.md §5.6 п.8 — ни маршрутизация, ни туннель его
+      не касаются. Ранняя гипотеза про DoH/ECH понижена до второстепенной: проверить её всё
+      ещё дёшево (выключить network.dns.echconfig.enabled), но объясняет она не всё.
+      СЛЕДСТВИЕ ДЛЯ ПРОБЫ: эту цель нельзя мерить обычным запросом — вердикт зависит от того,
+      чем притворяется клиент. TODO, не сделано: ops/probe/runner.py (перенесён 29.08.2026 из
+      ветки GitLab Duo) гоняет её только один раз с дефолтными заголовками. Полный
+      презентационный профиль (Accept-Language en-US, TZ=UTC, resistFingerprinting) —
+      браузерные сигналы, TZ и WebRTC по HTTP не передаются, значит детектор класса B4-soft
+      raw-socket зондом не собрать целиком — нужен headless-браузер или хотя бы второй проход
+      с другим Accept-Language как частичный сигнал. Пока не реализовано ни то, ни другое.
+
+  - id: google-search
+    class: foreign-core
+    domains: [google.com, "*.google.com", gstatic.com, "*.gstatic.com"]
+    # Проверяем реальное действие Search, а не landing page. 10.09.2026 landing page дал
+    # ложное «работает» при фактически не открывающемся поиске на мобильном Билайне.
+    probe: {url: "https://www.google.com/search?q=weather&hl=en", min_bytes: 55296}
+    actions:
+      - {id: search-query, operation: send, probe: {url: "https://www.google.com/search?q=weather&hl=en"}}
+
+  - id: openai
+    class: foreign-core
+    domains: [openai.com, "*.openai.com", chatgpt.com, "*.chatgpt.com"]
+    # 17.09.2026 landing anti-bot; robots.txt даёт 200 хотя бы на одном независимом exit.
+    # Проба остаётся non-authoritative: это только liveness автоматического клиента.
+    probe: {url: "https://chatgpt.com/robots.txt", authority: none}
+
+  - id: anthropic
+    class: foreign-core
+    domains: [anthropic.com, "*.anthropic.com", claude.ai, "*.claude.ai", claude.com, "*.claude.com"]
+    # Исторический id цели — anthropic; это Claude-цель из TZ-37, id не переименовываем,
+    # потому что его уже потребляют verdicts/store и старые отчёты.
+    # 14.09.2026 runner: HTTP 403 challenged/anti-bot — отказ автоматике не является сетевым блоком.
+    probe: {url: "https://claude.ai/", authority: none}
+    actions:
+      - {id: send-message, operation: send, probe: {authority: none, evidence: insufficient_evidence}}
+    # No purpose-built message probe endpoint has been measured; missing action URL prevents POST.
+
+  - id: github
+    class: foreign-core
+    domains: [github.com, "*.github.com", githubusercontent.com, "*.githubusercontent.com"]
+    probe: {url: "https://github.com/", min_bytes: 346112}
+
+  - id: discord
+    class: foreign-core
+    domains: [discord.com, "*.discord.com", discordapp.com, "*.discordapp.net"]
+    probe: {url: "https://discord.com/app"}
+
+  - id: wikipedia
+    class: foreign-core
+    domains: [wikipedia.org, "*.wikipedia.org", wikimedia.org, "*.wikimedia.org"]
+    # 17.09.2026 page/API endpoints дают 403/141 B обоим exits, а dumps.wikimedia.org
+    # стабильно отдаёт 200/4745 B; используем его как non-authoritative liveness endpoint.
+    probe: {url: "https://dumps.wikimedia.org/", min_bytes: 16384, allow_small_eof: true, authority: none}
+
+  - id: spotify
+    class: foreign-core
+    domains: [spotify.com, "*.spotify.com", scdn.co, "*.scdn.co"]
+    probe: {url: "https://open.spotify.com/", min_bytes: 26624}
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: foreign-reddit-com
+    class: foreign-core
+    domains: [reddit.com]
+    probe: {url: "https://reddit.com/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 8397, status: 200, final_host: "www.reddit.com", measured_at: "2026-09-14"}
+
+  - id: foreign-x-com
+    class: foreign-core
+    domains: [x.com]
+    probe: {url: "https://x.com/", min_bytes: 16384}
+    audit: {bytes: 32982, status: 200, final_host: "x.com", measured_at: "2026-09-14"}
+
+  - id: foreign-instagram-com
+    class: foreign-core
+    domains: [instagram.com]
+    probe: {url: "https://instagram.com/", min_bytes: 204800}
+    audit: {bytes: 409979, status: 200, final_host: "www.instagram.com", measured_at: "2026-09-14"}
+
+  - id: foreign-facebook-com
+    class: foreign-core
+    domains: [facebook.com]
+    # 17.09.2026 landing отвечает 400 автоматике; robots.txt даёт 200 через рабочий foreign exit.
+    # Второго успешного exit для body-порога нет, поэтому liveness non-authoritative и без min_bytes.
+    probe: {url: "https://www.facebook.com/robots.txt", authority: none}
+
+  - id: foreign-whatsapp-com
+    class: foreign-core
+    domains: [whatsapp.com]
+    # 17.09.2026 landing отвечает 400; robots.txt даёт 200 через рабочий foreign exit.
+    # Второго успешного exit для body-порога нет, поэтому liveness non-authoritative и без min_bytes.
+    probe: {url: "https://www.whatsapp.com/robots.txt", authority: none}
+
+  - id: foreign-signal-org
+    class: foreign-core
+    domains: [signal.org]
+    probe: {url: "https://signal.org/", min_bytes: 16384}
+    audit: {bytes: 22194, status: 200, final_host: "signal.org", measured_at: "2026-09-14"}
+
+  - id: foreign-slack-com
+    class: foreign-core
+    domains: [slack.com]
+    probe: {url: "https://slack.com/", min_bytes: 147456}
+    audit: {bytes: 257800, status: 200, final_host: "slack.com", measured_at: "2026-09-14"}
+
+  - id: foreign-zoom-us
+    class: foreign-core
+    domains: [zoom.us, zoom.com]
+    probe: {url: "https://zoom.us/", min_bytes: 179200}
+    audit: {bytes: 300329, status: 200, final_host: "www.zoom.com", measured_at: "2026-09-14"}
+
+  - id: foreign-dropbox-com
+    class: foreign-core
+    domains: [dropbox.com]
+    probe: {url: "https://dropbox.com/", min_bytes: 344064}
+    audit: {bytes: 595266, status: 200, final_host: "www.dropbox.com", measured_at: "2026-09-14"}
+
+  - id: foreign-gitlab-com
+    class: foreign-core
+    domains: [gitlab.com]
+    probe: {url: "https://gitlab.com/", min_bytes: 135168}
+    audit: {bytes: 225586, status: 200, final_host: "about.gitlab.com", measured_at: "2026-09-14"}
+
+  - id: foreign-huggingface-co
+    class: foreign-core
+    domains: [huggingface.co]
+    probe: {url: "https://huggingface.co/", min_bytes: 105472}
+    audit: {bytes: 178247, status: 200, final_host: "huggingface.co", measured_at: "2026-09-14"}
+
+  - id: foreign-twitch-tv
+    class: foreign-core
+    domains: [twitch.tv]
+    probe: {url: "https://twitch.tv/", min_bytes: 119808}
+    audit: {bytes: 200371, status: 200, final_host: "www.twitch.tv", measured_at: "2026-09-14"}
+
+  - id: foreign-tiktok-com
+    class: foreign-core
+    domains: [tiktok.com]
+    probe: {url: "https://tiktok.com/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 377323, status: 200, final_host: "www.tiktok.com", measured_at: "2026-09-14"}
+
+  - id: foreign-linkedin-com
+    class: foreign-core
+    domains: [linkedin.com]
+    probe: {url: "https://linkedin.com/", min_bytes: 10240}
+    audit: {bytes: 21222, status: 200, final_host: "linkedin.com", measured_at: "2026-09-14"}
+
+  - id: foreign-figma-com
+    class: foreign-core
+    domains: [figma.com]
+    probe: {url: "https://figma.com/", min_bytes: 1009664}
+    audit: {bytes: 1683201, status: 200, final_host: "www.figma.com", measured_at: "2026-09-14"}
+
+  - id: foreign-deepl-com
+    class: foreign-core
+    domains: [deepl.com]
+    probe: {url: "https://deepl.com/", min_bytes: 143360}
+    audit: {bytes: 289968, status: 200, final_host: "www.deepl.com", measured_at: "2026-09-14"}
+
+  - id: foreign-microsoft-com
+    class: foreign-core
+    domains: [microsoft.com]
+    probe: {url: "https://microsoft.com/", min_bytes: 87040}
+    audit: {bytes: 160914, status: 200, final_host: "www.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: foreign-copilot-microsoft-com
+    class: foreign-core
+    domains: [copilot.microsoft.com]
+    probe: {url: "https://copilot.microsoft.com/", min_bytes: 18432}
+    audit: {bytes: 36909, status: 200, final_host: "copilot.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: foreign-drive-google-com
+    class: foreign-core
+    domains: [drive.google.com, accounts.google.com]
+    probe: {url: "https://drive.google.com/", min_bytes: 750592}
+    audit: {bytes: 946005, status: 200, final_host: "accounts.google.com", measured_at: "2026-09-14"}
+
+  - id: foreign-docs-google-com
+    class: foreign-core
+    domains: [docs.google.com, accounts.google.com]
+    probe: {url: "https://docs.google.com/", min_bytes: 750592}
+    audit: {bytes: 945276, status: 200, final_host: "accounts.google.com", measured_at: "2026-09-14"}
+
+  - id: foreign-maps-google-com
+    class: foreign-core
+    domains: [maps.google.com, google.com]
+    probe: {url: "https://maps.google.com/", min_bytes: 119808}
+    audit: {bytes: 221077, status: 200, final_host: "www.google.com", measured_at: "2026-09-14"}
+
+  - id: foreign-meet-google-com
+    class: foreign-core
+    domains: [meet.google.com, workspace.google.com]
+    probe: {url: "https://meet.google.com/", min_bytes: 282624}
+    audit: {bytes: 566764, status: 200, final_host: "workspace.google.com", measured_at: "2026-09-14"}
+
+  - id: foreign-teams-microsoft-com
+    class: foreign-core
+    domains: [teams.microsoft.com]
+    probe: {url: "https://teams.microsoft.com/", min_bytes: 218112}
+    audit: {bytes: 231751, status: 200, final_host: "teams.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: foreign-duckduckgo-com
+    class: foreign-core
+    domains: [duckduckgo.com]
+    probe: {url: "https://duckduckgo.com/", min_bytes: 198656}
+    audit: {bytes: 177097, status: 200, final_host: "duckduckgo.com", measured_at: "2026-09-14"}
+
+  - id: foreign-mozilla-org
+    class: foreign-core
+    domains: [mozilla.org]
+    probe: {url: "https://mozilla.org/", min_bytes: 69632}
+    audit: {bytes: 49276, status: 200, final_host: "www.mozilla.org", measured_at: "2026-09-14"}
+
+  - id: foreign-firefox-com
+    class: foreign-core
+    domains: [firefox.com]
+    probe: {url: "https://firefox.com/", min_bytes: 82944}
+    audit: {bytes: 47133, status: 200, final_host: "www.firefox.com", measured_at: "2026-09-14"}
+
+  - id: foreign-fragment-com
+    class: foreign-core
+    domains: [fragment.com]
+    probe: {url: "https://fragment.com/", min_bytes: 499712}
+    audit: {bytes: 833638, status: 200, final_host: "fragment.com", measured_at: "2026-09-14"}
+
+  - id: foreign-tdesktop-com
+    class: foreign-core
+    domains: [tdesktop.com, telegram.org]
+    probe: {url: "https://tdesktop.com/", min_bytes: 3072}
+    audit: {bytes: 6326, status: 200, final_host: "desktop.telegram.org", measured_at: "2026-09-14"}
+
+  # === bulk: главный кандидат снять байты с узла ===
+  - id: steam-cdn
+    class: bulk
+    domains: [steamcontent.com, "*.steamcontent.com", steamstatic.com, "*.akamai.steamstatic.com"]
+    probe: {url: "https://cdn.akamai.steamstatic.com/steam/apps/1091500/header.jpg", min_bytes: 20480}
+    примечание: Игровые CDN не цензурируются и не гео-режут РФ. Самая крупная статья экономии.
+
+  - id: steam-store
+    class: bulk
+    domains: [store.steampowered.com, steampowered.com, "*.steampowered.com", steamcommunity.com]
+    probe: {url: "https://store.steampowered.com/", min_bytes: 630784}
+    примечание: steamcommunity.com исторически попадал под блокировки — проверять отдельно
+      от CDN, вердикты могут разойтись.
+
+  - id: windows-update
+    class: bulk
+    domains: [windowsupdate.com, "*.windowsupdate.com", "*.delivery.mp.microsoft.com", "*.dl.delivery.mp.microsoft.com"]
+    # 14.09.2026 живой root endpoint отдаёт 402 B: дефолтные 64 KiB делали бы вечный ложный stall.
+    probe: {url: "http://download.windowsupdate.com/", min_bytes: 256, ok_status: [200, 403, 404]}
+
+  - id: windows-store
+    class: bulk
+    # ВЕСЬ магазин Microsoft, включая координатор Delivery Optimization и витрину. 07.09.2026:
+    # без "*.do.dsp.mp.microsoft.com"/"*.dsx.mp.microsoft.com" в bucket-direct магазин качал
+    # 60 МБ за 2 часа (координатор DO уходил gTLD → тоннель). Апекс mp.microsoft.com в
+    # bulk-direct-domains.txt закрывает всё это; здесь — для каталога.
+    domains: ["*.mp.microsoft.com", "*.do.dsp.mp.microsoft.com", "*.dsx.mp.microsoft.com",
+              emdl.ws.microsoft.com, "*.dlassets.xboxlive.com", "*.dlassets-ssl.xboxlive.com"]
+    # 14.09.2026 Python TLS ловит unexpected EOF на служебном root endpoint; не авторитетно для Store/DO.
+    # 15.09.2026 live audit: служебный root стабильно ответил HTTP 204 без тела — это валидная liveness-реакция.
+    probe: {url: "https://displaycatalog.mp.microsoft.com/", authority: none, ok_status: [200, 204, 400, 403, 404], allow_small_eof: true}
+
+  - id: apple-cdn
+    class: bulk
+    domains: ["*.apple.com", "*.mzstatic.com", "*.cdn-apple.com", "*.aaplimg.com"]
+    probe: {url: "https://www.apple.com/", min_bytes: 154624}
+
+  - id: google-play-cdn
+    class: bulk
+    domains: ["*.googleusercontent.com", "*.ggpht.com", play.googleapis.com]
+    # 17.09.2026 /generate_204 стабильно даёт HTTP 204 на обоих независимых exits;
+    # это честная liveness-проба без фиктивного payload-порога.
+    probe: {url: "https://play.googleapis.com/generate_204", ok_status: [204]}
+
+  - id: epic-games
+    class: bulk
+    domains: [epicgames.com, "*.epicgames.com", "*.unrealengine.com", "*.akamaized.net"]
+    # 17.09.2026 store anti-bot даёт 403, а status.epicgames.com стабильно 200 на обоих exits.
+    # Это non-authoritative liveness, не доказательство доступности магазина/загрузки.
+    probe: {url: "https://status.epicgames.com/", authority: none, min_bytes: 98304}
+
+  - id: nvidia
+    class: bulk
+    domains: [nvidia.com, "*.nvidia.com", "*.download.nvidia.com"]
+    probe: {url: "https://www.nvidia.com/"}
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: bulk-steamcdn-a-akamaihd-net
+    class: bulk
+    domains: [steamcdn-a.akamaihd.net]
+    probe: {url: "https://steamcdn-a.akamaihd.net/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 45, status: 200, final_host: "steamcdn-a.akamaihd.net", measured_at: "2026-09-14"}
+
+  - id: bulk-dl-google-com
+    class: bulk
+    domains: [dl.google.com, google.com]
+    probe: {url: "https://dl.google.com/", min_bytes: 282624}
+    audit: {bytes: 472723, status: 200, final_host: "www.google.com", measured_at: "2026-09-14"}
+
+  - id: bulk-download-microsoft-com
+    class: bulk
+    domains: [download.microsoft.com, microsoft.com]
+    probe: {url: "https://download.microsoft.com/", min_bytes: 86016}
+    audit: {bytes: 177510, status: 200, final_host: "www.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: bulk-microsoftedgeinsider-com
+    class: bulk
+    domains: [microsoftedgeinsider.com, microsoft.com]
+    probe: {url: "https://microsoftedgeinsider.com/", min_bytes: 49152}
+    audit: {bytes: 103757, status: 200, final_host: "explore.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: bulk-nodejs-org
+    class: bulk
+    domains: [nodejs.org]
+    probe: {url: "https://nodejs.org/", min_bytes: 319488}
+    audit: {bytes: 533635, status: 200, final_host: "nodejs.org", measured_at: "2026-09-14"}
+
+  - id: bulk-python-org
+    class: bulk
+    domains: [python.org]
+    probe: {url: "https://python.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 11702, status: 200, final_host: "www.python.org", measured_at: "2026-09-14"}
+
+  - id: bulk-files-pythonhosted-org
+    class: bulk
+    domains: [files.pythonhosted.org]
+    # 16.09.2026 root отдаёт 404/10 B на всех путях. Вместо него — immutable wheel six 1.17.0:
+    # оба независимых exits вернули HTTP 200 и ровно 11050 B; тело ниже FREEZE_FLOOR.
+    probe: {url: "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 11050, status: 200, final_host: "files.pythonhosted.org", measured_at: "2026-09-16"}
+
+  - id: bulk-blizzard-com
+    class: bulk
+    domains: [blizzard.com]
+    probe: {url: "https://blizzard.com/", min_bytes: 99328}
+    audit: {bytes: 158539, status: 200, final_host: "www.blizzard.com", measured_at: "2026-09-14"}
+
+  - id: bulk-ea-com
+    class: bulk
+    domains: [ea.com]
+    probe: {url: "https://ea.com/", min_bytes: 290816}
+    audit: {bytes: 486766, status: 200, final_host: "www.ea.com", measured_at: "2026-09-14"}
+
+  - id: bulk-download-docker-com
+    class: bulk
+    domains: [download.docker.com]
+    probe: {url: "https://download.docker.com/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 223, status: 200, final_host: "download.docker.com", measured_at: "2026-09-14"}
+
+  - id: bulk-dl-k8s-io
+    class: bulk
+    domains: [dl.k8s.io]
+    probe: {url: "https://dl.k8s.io/", min_bytes: 206848}
+    audit: {bytes: 345688, status: 200, final_host: "dl.k8s.io", measured_at: "2026-09-14"}
+
+  - id: bulk-packages-microsoft-com
+    class: bulk
+    domains: [packages.microsoft.com]
+    probe: {url: "https://packages.microsoft.com/", min_bytes: 1280}
+    audit: {bytes: 2711, status: 200, final_host: "packages.microsoft.com", measured_at: "2026-09-14"}
+
+  - id: bulk-repo-anaconda-com
+    class: bulk
+    domains: [repo.anaconda.com]
+    probe: {url: "https://repo.anaconda.com/", min_bytes: 3584}
+    audit: {bytes: 7232, status: 200, final_host: "repo.anaconda.com", measured_at: "2026-09-14"}
+
+  - id: bulk-download-mozilla-org
+    class: bulk
+    domains: [download.mozilla.org, mozilla.org]
+    probe: {url: "https://download.mozilla.org/", min_bytes: 24576}
+    audit: {bytes: 49276, status: 200, final_host: "www.mozilla.org", measured_at: "2026-09-14"}
+
+  - id: bulk-archive-mozilla-org
+    class: bulk
+    domains: [archive.mozilla.org]
+    probe: {url: "https://archive.mozilla.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 1600, status: 200, final_host: "archive.mozilla.org", measured_at: "2026-09-14"}
+
+  - id: bulk-ftp-mozilla-org
+    class: bulk
+    domains: [ftp.mozilla.org]
+    probe: {url: "https://ftp.mozilla.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 1600, status: 200, final_host: "ftp.mozilla.org", measured_at: "2026-09-14"}
+
+  - id: bulk-raw-githubusercontent-com
+    class: bulk
+    domains: [raw.githubusercontent.com, github.com]
+    probe: {url: "https://raw.githubusercontent.com/", min_bytes: 286720}
+    audit: {bytes: 577040, status: 200, final_host: "github.com", measured_at: "2026-09-14"}
+
+  - id: bulk-cdn-jsdelivr-net
+    class: bulk
+    domains: [cdn.jsdelivr.net, jsdelivr.com]
+    probe: {url: "https://cdn.jsdelivr.net/", min_bytes: 28672}
+    audit: {bytes: 48904, status: 200, final_host: "www.jsdelivr.com", measured_at: "2026-09-14"}
+
+  - id: bulk-unpkg-com
+    class: bulk
+    domains: [unpkg.com]
+    probe: {url: "https://unpkg.com/", min_bytes: 27648}
+    audit: {bytes: 47575, status: 200, final_host: "unpkg.com", measured_at: "2026-09-14"}
+
+  - id: bulk-repo-maven-apache-org
+    class: bulk
+    domains: [repo.maven.apache.org]
+    probe: {url: "https://repo.maven.apache.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 308, status: 200, final_host: "repo.maven.apache.org", measured_at: "2026-09-14"}
+
+  - id: bulk-services-gradle-org
+    class: bulk
+    domains: [services.gradle.org]
+    probe: {url: "https://services.gradle.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 2802, status: 200, final_host: "services.gradle.org", measured_at: "2026-09-14"}
+
+  - id: bulk-downloads-gradle-org
+    class: bulk
+    domains: [downloads.gradle.org]
+    probe: {url: "https://downloads.gradle.org/", min_bytes: 211968}
+    audit: {bytes: 354206, status: 200, final_host: "downloads.gradle.org", measured_at: "2026-09-14"}
+
+  # === reputation: проверка, не забанен ли наш exit как datacenter (класс B5) ===
+  - id: cloudflare-challenge
+    class: reputation
+    domains: ["*.cloudflare.com"]
+    # 14.09.2026 trace endpoint отдаёт ~252 B; 512 B был невозможным порогом.
+    probe: {url: "https://www.cloudflare.com/cdn-cgi/trace", min_bytes: 16384, allow_small_eof: true}
+    fail_markers: ["Just a moment", "cf-chl", "Checking your browser"]
+    примечание: Канарейка репутации exit-IP. Ловит момент, когда узел начинает получать
+      челленджи вместо контента — раньше, чем это заметят двадцать человек.
+
+  - id: netflix
+    class: reputation
+    domains: [netflix.com, "*.netflix.com", "*.nflxvideo.net"]
+    probe: {url: "https://www.netflix.com/"}
+    fail_markers: ["proxy", "unblocker", "VPN"]
+
+  - id: google-accounts
+    class: reputation
+    domains: [accounts.google.com]
+    probe: {url: "https://accounts.google.com/", min_bytes: 749568}
+    примечание: Anti-abuse Google по datacenter-IP — частая причина "почему у меня вечно
+      просят подтвердить вход".
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: rep-api-ipify-org
+    class: reputation
+    domains: [api.ipify.org]
+    probe: {url: "https://api.ipify.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 14, status: 200, final_host: "api.ipify.org", measured_at: "2026-09-14"}
+
+  - id: rep-ipinfo-io
+    class: reputation
+    domains: [ipinfo.io]
+    probe: {url: "https://ipinfo.io/", min_bytes: 151552}
+    audit: {bytes: 253835, status: 200, final_host: "ipinfo.io", measured_at: "2026-09-14"}
+
+  - id: rep-ifconfig-me
+    class: reputation
+    domains: [ifconfig.me]
+    probe: {url: "https://ifconfig.me/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 10652, status: 200, final_host: "ifconfig.me", measured_at: "2026-09-14"}
+
+  - id: rep-icanhazip-com
+    class: reputation
+    domains: [icanhazip.com]
+    probe: {url: "https://icanhazip.com/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 15, status: 200, final_host: "icanhazip.com", measured_at: "2026-09-14"}
+
+  - id: rep-browserleaks-com
+    class: reputation
+    domains: [browserleaks.com]
+    probe: {url: "https://browserleaks.com/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 12700, status: 200, final_host: "browserleaks.com", measured_at: "2026-09-14"}
+
+  - id: rep-ipleak-net
+    class: reputation
+    domains: [ipleak.net]
+    probe: {url: "https://ipleak.net/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 13046, status: 200, final_host: "ipleak.net", measured_at: "2026-09-14"}
+
+  - id: rep-ipwho-is
+    class: reputation
+    domains: [ipwho.is]
+    probe: {url: "https://ipwho.is/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 1000, status: 200, final_host: "ipwho.is", measured_at: "2026-09-14"}
+
+  - id: rep-ifconfig-co
+    class: reputation
+    domains: [ifconfig.co]
+    probe: {url: "https://ifconfig.co/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 20760, status: 200, final_host: "ifconfig.co", measured_at: "2026-09-14"}
+
+  # === control: отличить "наш путь сломался" от "цель лежит" ===
+  - id: own-node-probe
+    class: control
+    domains: []                       # подставляется деплоем из nodes.yaml
+    probe: {url: "https://{node_dest}/hc/probe-24k.bin", min_bytes: 24576, authority: none}
+    примечание: >
+      Тот же файл, что использует клиентская проба (PLAN.md §5.3). Через туннель обязан быть
+      ok всегда; если красный — проблема в канале, а не в маршрутизации.
+
+  - id: neutral-baseline
+    class: control
+    domains: [example.com, "*.example.com"]
+    probe: {url: "https://example.com/", min_bytes: 16384, allow_small_eof: true}
+    примечание: >
+      Ничем не примечательная зарубежная цель. Красная одновременно со всеми — признак волны
+      или падения самого канала, а не блокировки конкретного сервиса. min_bytes занижен
+      намеренно, нашлось прогоном ops/probe/runner.py 29.08.2026 — страница example.com
+      весит 571 байт, дефолтные 64 КБ никогда не набирались.
+
+  # --- TZ-14 measured expansion: 2026-09-14 ---
+  - id: ctl-example-org
+    class: control
+    domains: [example.org]
+    probe: {url: "https://example.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 559, status: 200, final_host: "example.org", measured_at: "2026-09-14"}
+
+  - id: ctl-example-net
+    class: control
+    domains: [example.net]
+    probe: {url: "https://example.net/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 559, status: 200, final_host: "example.net", measured_at: "2026-09-14"}
+
+  - id: ctl-iana-org
+    class: control
+    domains: [iana.org]
+    probe: {url: "https://iana.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 6253, status: 200, final_host: "www.iana.org", measured_at: "2026-09-14"}
+
+  - id: ctl-httpbin-org
+    class: control
+    domains: [httpbin.org]
+    probe: {url: "https://httpbin.org/", min_bytes: 16384, allow_small_eof: true}
+    audit: {bytes: 9593, status: 200, final_host: "httpbin.org", measured_at: "2026-09-14"}
+
+  - id: ctl-bing-com
+    class: control
+    domains: [bing.com]
+    probe: {url: "https://bing.com/", min_bytes: 36864}
+    audit: {bytes: 66969, status: 200, final_host: "www.bing.com", measured_at: "2026-09-14"}
